@@ -1,14 +1,14 @@
-use glam::{FloatExt, Mat4, Quat, Vec3};
+use glam::{FloatExt, Mat4, Vec3};
 use stardust_xr_asteroids::{
     Context, CustomElement as _, Element, Entity, Migrate, Reify, Tasker,
     client::ClientState,
-    components::Containable,
-    elements::{Lines, Pen, PenState},
+    components::{Containable, Derezzable, Lines},
+    elements::{Pen, PenState, Spatial},
 };
 use stardust_xr_fusion::{
     drawable::{Line, LinePoint},
-    fields::Shape,
-    types::rgba_linear,
+    fields::{CubicBezierControlPoint, Shape},
+    types::{Posef, rgba_linear},
 };
 
 #[tokio::main(flavor = "current_thread")]
@@ -21,6 +21,8 @@ const SPACING: f32 = 0.004;
 const SWEEPS: usize = 60;
 /// m/s where a point gets the full pull toward its chord, slower strokes keep their detail
 const REFERENCE_SPEED: f32 = 0.3;
+/// resampled points per spline anchor, the field is a linear scan so every anchor costs on each sample
+const SPLINE_STRIDE: usize = 6;
 
 #[derive(Clone, Copy, Debug)]
 struct StrokePoint {
@@ -96,12 +98,33 @@ fn resample(raw: &[StrokePoint], spacing: f32) -> Vec<StrokePoint> {
     out
 }
 
+/// catmull-rom through every few points, the stroke is already smooth so a sparse fit loses nothing you can grab
+fn spline(line: &Line) -> Vec<CubicBezierControlPoint> {
+    let pts = &line.points;
+    let mut idx: Vec<usize> = (0..pts.len()).step_by(SPLINE_STRIDE).collect();
+    if pts.len() > 1 && idx.last() != Some(&(pts.len() - 1)) {
+        idx.push(pts.len() - 1);
+    }
+    let anchor = |i: usize| Vec3::from(pts[idx[i]].point);
+    (0..idx.len())
+        .map(|i| {
+            let p = anchor(i);
+            let tangent = (anchor((i + 1).min(idx.len() - 1)) - anchor(i.saturating_sub(1))) / 6.0;
+            CubicBezierControlPoint {
+                handle_in: (p - tangent).into(),
+                anchor: p.into(),
+                handle_out: (p + tangent).into(),
+                thickness: pts[idx[i]].thickness,
+            }
+        })
+        .collect()
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 struct State {
     strokes: Vec<Line>,
     line_thickness: f32,
-    pen_pos: Vec3,
-    pen_rot: Quat,
+    pen_pose: Option<Posef>,
     #[serde(skip)]
     raw: Vec<StrokePoint>,
 }
@@ -110,9 +133,15 @@ impl Default for State {
         State {
             strokes: Vec::new(),
             line_thickness: 0.005,
-            pen_pos: Vec3::ZERO,
-            pen_rot: Quat::IDENTITY,
+            pen_pose: Some(Posef::default()),
             raw: Vec::new(),
+        }
+    }
+}
+impl State {
+    fn check_dead(&self, context: &Context) {
+        if self.pen_pose.is_none() && self.strokes.is_empty() {
+            context.stop();
         }
     }
 }
@@ -129,57 +158,87 @@ impl Reify for State {
         _tasks: impl Tasker<Self>,
         _props: (),
     ) -> impl Element<Self> {
-        Entity::new(Shape::Transform {
-            transform: (Mat4::from_rotation_translation(self.pen_rot, self.pen_pos)
-                * Mat4::from_translation([0.0, 0.075 / 2.0, 0.0].into()))
-            .into(),
-            shape: Box::new(Shape::Cylinder {
-                length: 0.075,
-                radius: 0.0025 / 2.0,
-            }),
-        })
-        .component(Containable::default())
-        .build()
-        .child(
-            Pen::<State>::new(self.pen_pos, self.pen_rot, {
-                let context = context.clone();
-                move |state, pen_state, pos, rot| {
-                    state.pen_pos = pos.into();
-                    state.pen_rot = rot.into();
-                    match pen_state {
-                        PenState::StartedDrawing(strength) => {
-                            state.raw = vec![StrokePoint {
-                                pos: state.pen_pos,
-                                thickness: state.line_thickness * strength,
-                                t: context.time(),
-                            }];
-                            state.strokes.push(Line {
-                                points: stabilize(&state.raw),
-                                cyclic: false,
-                            });
-                        }
-                        PenState::Drawing(strength) => {
-                            state.raw.push(StrokePoint {
-                                pos: state.pen_pos,
-                                thickness: state.line_thickness * strength,
-                                t: context.time(),
-                            });
-                            if let Some(stroke) = state.strokes.last_mut() {
-                                stroke.points = stabilize(&state.raw);
+        Spatial::default()
+            .build()
+            .maybe_child(self.pen_pose.map(|pen_pose| {
+                Pen::<State>::new(pen_pose.position, pen_pose.orientation, {
+                    let context = context.clone();
+                    move |state, pen_state, pos, rot| {
+                        let Some(pen_pose) = state.pen_pose.as_mut() else {
+                            return;
+                        };
+                        pen_pose.position = pos;
+                        pen_pose.orientation = rot;
+                        match pen_state {
+                            PenState::StartedDrawing(strength) => {
+                                state.raw = vec![StrokePoint {
+                                    pos: pen_pose.position.into(),
+                                    thickness: state.line_thickness * strength,
+                                    t: context.time(),
+                                }];
+                                state.strokes.push(Line {
+                                    points: stabilize(&state.raw),
+                                    cyclic: false,
+                                });
                             }
+                            PenState::Drawing(_) if state.raw.is_empty() => {}
+                            PenState::Drawing(strength) => {
+                                state.raw.push(StrokePoint {
+                                    pos: pen_pose.position.into(),
+                                    thickness: state.line_thickness * strength,
+                                    t: context.time(),
+                                });
+                                if let Some(stroke) = state.strokes.last_mut() {
+                                    stroke.points = stabilize(&state.raw);
+                                }
+                            }
+                            PenState::StoppedDrawing => state.raw.clear(),
+                            _ => {}
+                        };
+                    }
+                })
+                .color(rgba_linear!(0.5, 0.0, 0.0, 1.0))
+                .hand_draw_threshold(0.65_f32)
+                .build()
+                .child(
+                    Entity::new(Shape::Transform {
+                        transform: Mat4::from_translation([0.0, 0.075 / 2.0, 0.0].into()).into(),
+                        shape: Box::new(Shape::Cylinder {
+                            length: 0.075,
+                            radius: 0.0025 / 2.0,
+                        }),
+                    })
+                    .component(Containable::default())
+                    .component(Derezzable::new({
+                        let context = context.clone();
+                        move |state: &mut State| {
+                            println!("die pen, die");
+                            state.pen_pose.take();
+                            state.check_dead(&context);
                         }
-                        _ => {}
-                    };
-                }
-            })
-            .color(rgba_linear!(0.5, 0.0, 0.0, 1.0))
-            .hand_draw_threshold(0.65)
-            .build(),
-        )
-        .children(
-            self.strokes
-                .iter()
-                .map(|line| Lines::new(vec![line.clone()]).build()),
-        )
+                    }))
+                    .build(),
+                )
+            }))
+            .children(self.strokes.iter().enumerate().map(|(i, line)| {
+                Entity::new(Shape::CubicBezierSpline {
+                    points: spline(line),
+                    cyclic: false,
+                })
+                .component(Derezzable::new({
+                    let context = context.clone();
+                    move |state: &mut State| {
+                        println!("die stroke, die");
+                        // derezzing the stroke being drawn ends it, otherwise drawing would continue into the one before
+                        if i == state.strokes.len() - 1 {
+                            state.raw.clear();
+                        }
+                        state.strokes.remove(i);
+                        state.check_dead(&context);
+                    }
+                }))
+                .component(Lines::new(vec![line.clone()]))
+                .build()
+            }))
     }
 }
