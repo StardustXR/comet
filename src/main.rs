@@ -1,4 +1,4 @@
-use glam::{FloatExt, Mat4, Vec3};
+use glam::{FloatExt, Mat4, Quat, Vec3};
 use stardust_xr_asteroids::{
     Context, CustomElement as _, Element, Entity, Migrate, Reify, Tasker,
     client::ClientState,
@@ -161,62 +161,66 @@ impl Reify for State {
         Spatial::default()
             .build()
             .maybe_child(self.pen_pose.map(|pen_pose| {
-                Pen::<State>::new(pen_pose.position, pen_pose.orientation, {
-                    let context = context.clone();
-                    move |state, pen_state, pos, rot| {
-                        let Some(pen_pose) = state.pen_pose.as_mut() else {
-                            return;
-                        };
-                        pen_pose.position = pos;
-                        pen_pose.orientation = rot;
-                        match pen_state {
-                            PenState::StartedDrawing(strength) => {
-                                state.raw = vec![StrokePoint {
-                                    pos: pen_pose.position.into(),
-                                    thickness: state.line_thickness * strength,
-                                    t: context.time(),
-                                }];
-                                state.strokes.push(Line {
-                                    points: stabilize(&state.raw),
-                                    cyclic: false,
-                                });
-                            }
-                            PenState::Drawing(_) if state.raw.is_empty() => {}
-                            PenState::Drawing(strength) => {
-                                state.raw.push(StrokePoint {
-                                    pos: pen_pose.position.into(),
-                                    thickness: state.line_thickness * strength,
-                                    t: context.time(),
-                                });
-                                if let Some(stroke) = state.strokes.last_mut() {
-                                    stroke.points = stabilize(&state.raw);
-                                }
-                            }
-                            PenState::StoppedDrawing => state.raw.clear(),
-                            _ => {}
-                        };
-                    }
+                Entity::new(Shape::Transform {
+                    transform: (Mat4::from_rotation_translation(
+                        Quat::from(pen_pose.orientation),
+                        Vec3::from(pen_pose.position),
+                    ) * Mat4::from_translation([0.0, 0.075 / 2.0, 0.0].into()))
+                    .into(),
+                    shape: Box::new(Shape::Cylinder {
+                        length: 0.075,
+                        radius: 0.0025,
+                    }),
                 })
-                .color(rgba_linear!(0.5, 0.0, 0.0, 1.0))
-                .hand_draw_threshold(0.65_f32)
+                .component(Containable::default())
+                .component(Derezzable::new({
+                    let context = context.clone();
+                    move |state: &mut State| {
+                        println!("die pen, die");
+                        state.pen_pose.take();
+                        state.check_dead(&context);
+                    }
+                }))
                 .build()
                 .child(
-                    Entity::new(Shape::Transform {
-                        transform: Mat4::from_translation([0.0, 0.075 / 2.0, 0.0].into()).into(),
-                        shape: Box::new(Shape::Cylinder {
-                            length: 0.075,
-                            radius: 0.0025 / 2.0,
-                        }),
-                    })
-                    .component(Containable::default())
-                    .component(Derezzable::new({
+                    Pen::<State>::new(pen_pose.position, pen_pose.orientation, {
                         let context = context.clone();
-                        move |state: &mut State| {
-                            println!("die pen, die");
-                            state.pen_pose.take();
-                            state.check_dead(&context);
+                        move |state, pen_state, pos, rot| {
+                            let Some(pen_pose) = state.pen_pose.as_mut() else {
+                                return;
+                            };
+                            pen_pose.position = pos;
+                            pen_pose.orientation = rot;
+                            match pen_state {
+                                PenState::StartedDrawing(strength) => {
+                                    state.raw = vec![StrokePoint {
+                                        pos: pen_pose.position.into(),
+                                        thickness: state.line_thickness * strength,
+                                        t: context.time(),
+                                    }];
+                                    state.strokes.push(Line {
+                                        points: stabilize(&state.raw),
+                                        cyclic: false,
+                                    });
+                                }
+                                PenState::Drawing(_) if state.raw.is_empty() => {}
+                                PenState::Drawing(strength) => {
+                                    state.raw.push(StrokePoint {
+                                        pos: pen_pose.position.into(),
+                                        thickness: state.line_thickness * strength,
+                                        t: context.time(),
+                                    });
+                                    if let Some(stroke) = state.strokes.last_mut() {
+                                        stroke.points = stabilize(&state.raw);
+                                    }
+                                }
+                                PenState::StoppedDrawing => state.raw.clear(),
+                                _ => {}
+                            };
                         }
-                    }))
+                    })
+                    .color(rgba_linear!(0.5, 0.0, 0.0, 1.0))
+                    .hand_draw_threshold(0.65_f32)
                     .build(),
                 )
             }))
