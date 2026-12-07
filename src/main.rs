@@ -176,7 +176,6 @@ impl Reify for State {
                 .component(Derezzable::new({
                     let context = context.clone();
                     move |state: &mut State| {
-                        println!("die pen, die");
                         state.pen_pose.take();
                         state.check_dead(&context);
                     }
@@ -232,7 +231,6 @@ impl Reify for State {
                 .component(Derezzable::new({
                     let context = context.clone();
                     move |state: &mut State| {
-                        println!("die stroke, die");
                         // derezzing the stroke being drawn ends it, otherwise drawing would continue into the one before
                         if i == state.strokes.len() - 1 {
                             state.raw.clear();
