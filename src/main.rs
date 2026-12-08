@@ -121,6 +121,7 @@ fn spline(line: &Line) -> Vec<CubicBezierControlPoint> {
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
+#[serde(default)]
 struct State {
     strokes: Vec<Line>,
     line_thickness: f32,
